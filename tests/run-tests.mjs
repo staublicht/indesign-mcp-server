@@ -2,7 +2,7 @@
 // End-to-end tests: drives the MCP server over stdio against a real, running InDesign.
 //
 //   npm test                       (starts InDesign if needed)
-//   INDESIGN_APP_NAME="Adobe InDesign 2026" npm test
+//   INDESIGN_APP_NAME="Adobe InDesign 2027" npm test   (default: the newest running, else newest installed)
 //
 // Every document the tests create is closed again; documents you already have open are
 // never touched. Assertions only use our own messages and numeric values, never the
@@ -18,9 +18,13 @@ import path from 'path';
 import zlib from 'zlib';
 import { fileURLToPath } from 'url';
 import { deltaE } from '../lib/color.js';
+import { resolveAppName } from '../lib/app-name.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const APP = process.env.INDESIGN_APP_NAME || 'Adobe InDesign 2026';
+// The same choice as the server: INDESIGN_APP_NAME, else the newest running, else the newest installed InDesign.
+// The server under test gets the name explicitly, so both always talk to the same version.
+const APP = resolveAppName();
+process.env.INDESIGN_APP_NAME = APP;
 // Real-world sample graphics shipped in the repo (override with INDESIGN_TEST_AI / INDESIGN_TEST_EPS / INDESIGN_TEST_JPG)
 const SAMPLES = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'sample-files');
 for (const [key, name] of [['INDESIGN_TEST_AI', 'sample-1MB.ai'], ['INDESIGN_TEST_EPS', 'sample-1MB.eps'], ['INDESIGN_TEST_JPG', 'sample-1MB.jpg']]) {
@@ -575,7 +579,7 @@ async function main() {
     out = await call('apply_character_style_to_range', { frameId: id, styleName: 'Italic', startIndex: 0, endIndex: 1 });
     assert(/1 range/.test(out), out);
     const applied = inspect(`var s = app.activeDocument.pageItems.itemByID(${id}).parentStory; return s.characters[3].appliedCharacterStyle.name + "," + s.characters[0].appliedCharacterStyle.name + "," + s.characters[15].appliedCharacterStyle.name;`);
-    eq(applied, 'Bold,Italic,[None]', 'styles landed on the right characters');
+    eq(applied, `Bold,Italic,${inspect('return app.activeDocument.characterStyles[0].name;')}`, 'styles landed on the right characters (the last one has [None], whatever its localised name)');
     await fails('apply_character_style_to_range', { frameId: id, styleName: 'Bold', matchText: 'not there' }, /not found/);
     await fails('apply_character_style_to_range', { frameId: id, styleName: 'Bold', startIndex: 5, endIndex: 500 }, /Invalid range/);
     await fails('apply_character_style_to_range', { frameId: id, styleName: 'NoSuch', matchText: 'Um' }, /not found/);
@@ -589,7 +593,7 @@ async function main() {
   console.log('\nObjects');
   let rect;
   await test('rectangle: id, rotate, geometry, opacity, overprint', async () => {
-    const out = await call('create_rectangle', { x: 20, y: 30, width: 40, height: 20, fillColor: 'Brand' });
+    const out = await call('create_rectangle', { x: 20, y: 30, width: 40, height: 20, fillColor: 'Brand', strokeColor: 'None' });
     rect = idOf(out);
     assert(rect > 0 && /fill=Brand/.test(out), out);
     await fails('create_rectangle', { x: 0, y: 0, width: 5, height: 5, fillColor: 'NoSuchSwatch' }, /Swatch not found/);
@@ -875,8 +879,9 @@ async function main() {
   await test('typography fixes keep the formatting (GREP, not story rewrites)', async () => {
     const id = idOf(await call('create_text_frame', { content: 'Am 5. 3. 2024 sagte er "Hallo" -- und  "Welt" - ok  \nIch bin da', paragraphStyle: 'Body', x: 10, y: 60, width: 120, height: 40 }));
     await call('apply_character_style_to_range', { frameId: id, styleName: 'Bold', matchText: 'sagte' });
+    const straight = inspect(`return String(app.activeDocument.pageItems.itemByID(${id}).parentStory.contents.indexOf('"') !== -1);`) === 'true';
     const out = await call('fix_typography_in_selection', { frameId: id });
-    assert(/date/i.test(out) && /opening quote/.test(out) && /em dash/.test(out) && /multiple space/.test(out), out);
+    assert(/date/i.test(out) && (/opening quote/.test(out) || !straight) && /em dash/.test(out) && /multiple space/.test(out), out);
     const text = await call('get_text_content', { frameId: id, normalizeSpaces: false });
     assert(text.includes('5. 3. 2024'), `date uses thin spaces: ${text}`);
     assert(text.includes('„Hallo“') && text.includes('„Welt“'), `German quotes: ${text}`);
@@ -1143,11 +1148,11 @@ async function main() {
     let out = await call('create_line', { x1: 10, y1: 10, x2: 100, y2: 10, weight: 3, stroke: 'BandGreen', endCap: 'round', arrowEnd: 'triangle', dash: [6, 3], opacity: 50, label: 'ln' });
     const line = idOf(out);
     assert(/GraphicLine/.test(out) && /points=2 paths=1 closed=false/.test(out) && /stroke=BandGreen\/3pt/.test(out), out);
-    eq(inspect(`var l = app.activeDocument.pageItems.itemByID(${line}); return [String(l.rightLineEnd), String(l.leftLineEnd), String(l.endCap), l.strokeType.name, l.strokeDashAndGap.join("/")].join(",");`), 'TRIANGLE_ARROW_HEAD,NONE,ROUND_END_CAP,Dashed,6/3', 'arrowhead, cap and dash applied');
+    eq(inspect(`var l = app.activeDocument.pageItems.itemByID(${line}); return [String(l.rightLineEnd), String(l.leftLineEnd), String(l.endCap), (l.strokeType.name === app.activeDocument.strokeStyles.itemByName("$ID/Dashed").name ? "Dashed" : l.strokeType.name), l.strokeDashAndGap.join("/")].join(",");`), 'TRIANGLE_ARROW_HEAD,NONE,ROUND_END_CAP,Dashed,6/3', 'arrowhead, cap and dash applied');
     out = await call('create_line', { x1: 10, y1: 30, x2: 100, y2: 30, controlPoint1: { x: 40, y: 10 }, controlPoint2: { x: 70, y: 50 }, dashStyle: 'dotted' .replace('d', 'D') });
     const curve = readPoints(await call('edit_path_points', { id: idOf(out) }));
     near(curve[0].rx, 40, 0.01, 'curved line handle 1 x'); near(curve[0].ry, 10, 0.01, 'handle 1 y'); near(curve[1].lx, 70, 0.01, 'handle 2 x'); near(curve[1].ly, 50, 0.01, 'handle 2 y');
-    assert(/Dotted/.test(inspect(`return app.activeDocument.pageItems.itemByID(${idOf(out)}).strokeType.name;`)), 'named stroke style applied');
+    assert(/Dotted|Gepunktet/.test(inspect(`return app.activeDocument.pageItems.itemByID(${idOf(out)}).strokeType.name;`)), 'named stroke style applied');
     await fails('create_line', { x1: 0, y1: 0, x2: 1, y2: 1, arrowEnd: 'rocket' }, /Invalid parameter "arrowEnd"/);
     await fails('create_line', { x1: 0, y1: 0, x2: 1, y2: 1, dashStyle: 'Nonexistent Style' }, /Stroke style not found/);
     for (const [args, points, label] of [
@@ -1255,9 +1260,9 @@ async function main() {
     out = await call('set_object_stroke', { id: ids[1], swatch: 'Black', weight: 4, tint: 80, alignment: 'inside', join: 'round', cap: 'round', miterLimit: 6, dash: [8, 4], opacity: 40 });
     assert(/stroke=Black\/4pt/.test(out), out);
     eq(order(), before, 'the stacking order is unchanged after changing the stroke');
-    eq(inspect(`var r = app.activeDocument.pageItems.itemByID(${ids[1]}); return [String(r.strokeAlignment), String(r.endJoin), String(r.endCap), r.miterLimit, r.strokeType.name, r.strokeDashAndGap.join("/"), Math.round(r.strokeTint), Math.round(r.strokeTransparencySettings.blendingSettings.opacity)].join(",");`), 'INSIDE_ALIGNMENT,ROUND_END_JOIN,ROUND_END_CAP,6,Dashed,8/4,80,40', 'all stroke properties applied');
+    eq(inspect(`var r = app.activeDocument.pageItems.itemByID(${ids[1]}); return [String(r.strokeAlignment), String(r.endJoin), String(r.endCap), r.miterLimit, (r.strokeType.name === app.activeDocument.strokeStyles.itemByName("$ID/Dashed").name ? "Dashed" : r.strokeType.name), r.strokeDashAndGap.join("/"), Math.round(r.strokeTint), Math.round(r.strokeTransparencySettings.blendingSettings.opacity)].join(",");`), 'INSIDE_ALIGNMENT,ROUND_END_JOIN,ROUND_END_CAP,6,Dashed,8/4,80,40', 'all stroke properties applied');
     await call('set_object_stroke', { id: ids[1], dashStyle: 'solid' });
-    assert(/Solid/.test(inspect(`return app.activeDocument.pageItems.itemByID(${ids[1]}).strokeType.name;`)), 'back to solid');
+    eq(inspect(`return app.activeDocument.pageItems.itemByID(${ids[1]}).strokeType.name;`), inspect('return app.activeDocument.strokeStyles.itemByName("$ID/Solid").name;'), 'back to solid');
     const tf = idOf(await call('create_text_frame', { content: 'framed', y: 150, width: 60, height: 20 }));
     await call('set_object_fill', { id: tf, swatch: 'Accent' });
     await call('set_object_stroke', { id: tf, swatch: 'Black', weight: 1 });
@@ -1343,7 +1348,7 @@ async function main() {
 
     // distribute with fixed spacing
     const d = [];
-    for (const x of [10, 30, 100]) d.push(idOf(await call('create_rectangle', { x, y: 150, width: 10, height: 10 })));
+    for (const x of [10, 30, 100]) d.push(idOf(await call('create_rectangle', { x, y: 150, width: 10, height: 10, strokeColor: 'None' })));
     await call('distribute_objects', { ids: d, distribution: 'horizontal_space', spacing: 5 });
     const xs = [];
     for (const id of d) xs.push(geo(await call('get_object_info', { id })));
@@ -1720,11 +1725,11 @@ async function main() {
       hyphenateWordsLongerThan: 8, hyphenateAfterFirst: 3, hyphenateBeforeLast: 4, hyphenateLadderLimit: 2, hyphenateCapitalizedWords: false,
       keepWithNext: 1, keepWithPrevious: true, keepFirstLines: 2, keepLastLines: 2, tracking: 25, kerning: 'Optical', leftIndent: 4, firstLineIndent: 2,
     });
-    assert(/hyphenation=false/.test(out) && /composer=Adobe Single-line Composer/.test(out) && /capitalization=ALL_CAPS/.test(out) && /ligatures=false/.test(out), out);
-    eq(inspect(`var p = app.activeDocument.paragraphStyles.itemByName("Typo"); return [p.hyphenateWordsLongerThan, p.hyphenateAfterFirst, p.hyphenateBeforeLast, p.hyphenateLadderLimit, p.hyphenateCapitalizedWords, String(p.otfFigureStyle), p.otfDiscretionaryLigature, p.otfSlashedZero, p.keepWithPrevious, p.keepFirstLines, p.keepLastLines, p.tracking, String(p.kerningMethod)].join(",");`),
+    assert(/hyphenation=false/.test(out) && /composer=(Adobe Single-line Composer|Adobe Ein-Zeilen-Setzer)/.test(out) && /capitalization=ALL_CAPS/.test(out) && /ligatures=false/.test(out), out);
+    eq(inspect(`var p = app.activeDocument.paragraphStyles.itemByName("Typo"); return [p.hyphenateWordsLongerThan, p.hyphenateAfterFirst, p.hyphenateBeforeLast, p.hyphenateLadderLimit, p.hyphenateCapitalizedWords, String(p.otfFigureStyle), p.otfDiscretionaryLigature, p.otfSlashedZero, p.keepWithPrevious, p.keepFirstLines, p.keepLastLines, p.tracking, (function () { var q = app.activeDocument.paragraphStyles.add(); q.kerningMethod = "$ID/Optical"; var k = q.kerningMethod === p.kerningMethod ? "Optical" : String(p.kerningMethod); q.remove(); return k; })()].join(",");`),
       '8,3,4,2,false,PROPORTIONAL_OLDSTYLE,true,true,true,2,2,25,Optical', 'every property really landed on the style');
     out = await call('modify_paragraph_style', { styleName: 'Typo', composer: 'paragraph', capitalization: 'normal', hyphenation: true, ligatures: true });
-    assert(/composer=Adobe Paragraph Composer/.test(out) && /capitalization=NORMAL/.test(out) && /hyphenation=true/.test(out), out);
+    assert(/composer=(Adobe Paragraph Composer|Adobe-Absatzsetzer)/.test(out) && /capitalization=NORMAL/.test(out) && /hyphenation=true/.test(out), out);
     await fails('create_paragraph_style', { name: 'T2', composer: 'magic' }, /Invalid parameter "composer"/);
     await fails('create_paragraph_style', { name: 'T2', capitalization: 'shouting' }, /Invalid parameter "capitalization"/);
     await fails('create_paragraph_style', { name: 'T2', openType: { sparkles: true } }, /Unknown openType feature: sparkles/);
@@ -1761,9 +1766,9 @@ async function main() {
     const dir = path.join(outDir, 'c7');
     const text = (f) => fs.readFileSync(f).toString('latin1');
     let out = await call('export_pdf', { filePath: path.join(dir, 'web.pdf'), preset: 'Web', confirmDestructive: true });
-    assert(/requested preset Web, effective preset \[Smallest File Size\]/.test(out), `the alias and the effective preset are both reported: ${out}`);
+    assert(/requested preset Web, effective preset \[(Smallest File Size|Kleinste Dateigröße)\]/.test(out), `the alias and the effective preset are both reported: ${out}`);
     out = await call('export_pdf', { filePath: path.join(dir, 'hq.pdf'), preset: 'Print', confirmDestructive: true });
-    assert(/requested preset Print, effective preset \[High Quality Print\]/.test(out), out);
+    assert(/requested preset Print, effective preset \[(High Quality Print|Qualitativ hochwertiger Druck)\]/.test(out), out);
     for (const [preset, effective, marker] of [['PDFX1a', '[PDF/X-1a:2001]', /PDF\/X-1a:2001/], ['PDFX3', '[PDF/X-3:2002]', /PDF\/X-3:2002/], ['PDFX4', '[PDF/X-4:2008]', /PDF\/X-4/]]) {
       const file = path.join(dir, `${preset}.pdf`);
       out = await call('export_pdf', { filePath: file, preset, confirmDestructive: true });

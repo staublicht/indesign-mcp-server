@@ -42,7 +42,7 @@ A comprehensive **Model Context Protocol (MCP) server** for **Adobe InDesign aut
 
 ## 📋 Prerequisites
 
-- **Adobe InDesign 2026** (or compatible; set `INDESIGN_APP_NAME` for another version)
+- **Adobe InDesign 2027** or 2026 (tested with 2027 = 22.0.1 in German and 2026 = 21.4 in English). The server talks to the newest InDesign that is running, else the newest installed; set `INDESIGN_APP_NAME` to pin one.
 - **macOS** (required for AppleScript integration)
 - **Node.js 18+**
 - **MCP-compatible client** (like Claude Desktop)
@@ -81,7 +81,7 @@ Add the server to your MCP client configuration (e.g., Claude Desktop):
 
 | Variable | Effect |
 |---|---|
-| `INDESIGN_APP_NAME` | Application name, default `Adobe InDesign 2026` |
+| `INDESIGN_APP_NAME` | Application name, e.g. `Adobe InDesign 2026`. Default: the newest running InDesign, else the newest installed one |
 | `INDESIGN_ALLOWED_DIRS` | Extra folders (colon-separated) the tools may read and write, besides your home folder and `/Users/Shared` |
 | `INDESIGN_TOOLS` | Only list some tool groups, so the model reads a shorter tool list. Comma-separated groups and/or single tool names, e.g. `documents,pages,text,styles,inspect`. Groups: `documents`, `pages`, `inspect`, `masters`, `text`, `typography`, `styles`, `vector`, `fill`, `objects`, `images`, `colour`, `tables`, `layers`, `export`, `utilities`. `batch` is always listed. Unset or `all` = every tool. |
 | `INDESIGN_TIMEOUT_MS` | Time limit for one InDesign script, default `120000`. A call that hits it reports that it may have partly run. |
@@ -1674,7 +1674,7 @@ create_path_from_svg({
 
 ## Known limits
 
-- **macOS only** (AppleScript is used to start scripts in InDesign). The application name defaults to `Adobe InDesign 2026`; set `INDESIGN_APP_NAME` for other versions.
+- **macOS only** (AppleScript is used to start scripts in InDesign). The server uses the newest running InDesign (else the newest installed); set `INDESIGN_APP_NAME` to pin a version.
 - One script runs at a time; calls are queued. A modal dialog open in InDesign blocks all tools until it is closed (calls time out after 60 s).
 - Fonts must be installed: unknown fonts are an error (`Font not installed: ...`), not silently ignored.
 - Tool scripts run with InDesign's user interaction set to "never interact" (restored afterwards), so an invalid request produces a tool error instead of a modal dialog that would block InDesign.
@@ -1702,7 +1702,7 @@ Errors are reported by number (`Code: 1234`) and never depend on InDesign's loca
 - A PDF preset overrides `app.pdfExportPreferences` (bleed, slug); only `pageRange` is taken from the preferences.
 
 ### Debugging
-Scripts live in `$TMPDIR/indesign-mcp/`. A successful run deletes its script; a failed run **keeps** it and the error message ends with `[debug script: <path>]`. Kept scripts older than three days are removed automatically. Open the `.jsx` in the ExtendScript debugger, or run it with `osascript -e 'tell application "Adobe InDesign 2026" to do script (POSIX file "<path>") language javascript'`.
+Scripts live in `$TMPDIR/indesign-mcp/`. A successful run deletes its script; a failed run **keeps** it and the error message ends with `[debug script: <path>]`. Kept scripts older than three days are removed automatically. Open the `.jsx` in the ExtendScript debugger, or run it with `osascript -e 'tell application "Adobe InDesign 2027" to do script (POSIX file "<path>") language javascript'`.
 
 ## Testing
 
@@ -1768,7 +1768,7 @@ for (const file of files) {
 ### Common Issues
 
 **"Adobe InDesign not found"**
-- Ensure InDesign is installed and running, and that `INDESIGN_APP_NAME` matches its name (default `Adobe InDesign 2026`)
+- Ensure InDesign is installed and running, and that `INDESIGN_APP_NAME` matches its name (default: the newest running, else the newest installed InDesign)
 - Allow your MCP client to control InDesign in System Settings > Privacy & Security > Automation
 
 **"Script execution failed"**

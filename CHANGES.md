@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### InDesign 2027
+- Works with InDesign 2027 (22.0); tested on 2027 (22.0.1, German UI) and 2026 (21.4, English UI): 76/76 live tests on each.
+- The server talks to `INDESIGN_APP_NAME` if set, else the newest running InDesign, else the newest installed one (was: always "Adobe InDesign 2026"). Re-checked every 10 s.
+- Fixes for non-English InDesign (found with the German 2027): kerning (`$ID/Optical`, `$ID/Metrics`) and composer (`$ID/HL Composer`, `$ID/HL Single`) use key strings; the dashed/solid stroke styles use `$ID/Dashed` / `$ID/Solid`, and other built-in stroke styles accept the English or the German name; the PDF preset aliases (Print, PressQuality, Web, ...) also find the German preset names.
+- `create_rectangle` / `create_ellipse` with `strokeColor: "None"` really remove the stroke (a document's default frame style may give new frames a 1 pt black stroke, as in a default German 2027).
+
 ### Speed
 - **`batch`**: run a list of tool calls in one request. `steps: [{ tool, arguments }]` (at most 50), `continueOnError` (default false). Every step is validated before the first runs and goes through the same handler as a direct call, `confirmDestructive` included. `batch` and `execute_indesign_code` cannot be steps.
 - **`INDESIGN_TOOLS`** environment variable: list only some tool groups (or single tools), so the model reads a shorter tool list. Groups: `documents`, `pages`, `inspect`, `masters`, `text`, `typography`, `styles`, `vector`, `fill`, `objects`, `images`, `colour`, `tables`, `layers`, `export`, `utilities`. Unset = all tools.

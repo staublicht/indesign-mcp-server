@@ -5,6 +5,7 @@
 
 import { parseTokens, hasTokens } from '../lib/text-tokens.js';
 import { targetScript } from '../lib/targets.js';
+import { pickAppName, DEFAULT_APP_NAME } from '../lib/app-name.js';
 
 let passed = 0;
 let failed = 0;
@@ -58,6 +59,16 @@ await test('layer switches and restores the active layer', () => {
 await test('a bad masterSide or a script without exactly one page lookup is refused', () => {
   throws(() => targetScript({ master: 'A', masterSide: 'top' }, SCRIPT), /masterSide/, 'side');
   throws(() => targetScript({ master: 'A' }, 'var x = 1;'), /one page lookup/, 'no lookup');
+});
+
+console.log('\nInDesign version');
+await test('INDESIGN_APP_NAME wins, then the newest running, then the newest installed', () => {
+  const both = ['Adobe InDesign 2026', 'Adobe InDesign 2027'];
+  same(pickAppName({ env: 'Adobe InDesign 2025', running: both, installed: both }), 'Adobe InDesign 2025', 'env');
+  same(pickAppName({ running: ['Adobe InDesign 2026'], installed: both }), 'Adobe InDesign 2026', 'running beats installed');
+  same(pickAppName({ running: both, installed: both }), 'Adobe InDesign 2027', 'newest running');
+  same(pickAppName({ running: [], installed: ['Adobe InDesign 2026', 'Adobe InDesign 2027', 'Adobe InDesign 2027 Prerelease'] }), 'Adobe InDesign 2027', 'newest installed');
+  same(pickAppName({ running: [], installed: [] }), DEFAULT_APP_NAME, 'fallback');
 });
 
 // ---------------------------------------------------------------- server-level tests

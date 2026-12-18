@@ -21,6 +21,7 @@ import { createGraphicsTools } from './tools/graphics-tools.js';
 import { createResourceTools } from './tools/resource-tools.js';
 import { createLayoutTools } from './tools/layout-tools.js';
 import { toolFilter } from './lib/tool-groups.js';
+import { resolveAppName } from './lib/app-name.js';
 import { parseTokens, hasTokens, mapTextSegments, TOKEN_HELP } from './lib/text-tokens.js';
 import { TARGET_PROPS, targetScript } from './lib/targets.js';
 
@@ -1206,8 +1207,16 @@ CAUTION: Only do this if you understand the risks and have verified the operatio
     return this._scriptDir;
   }
 
+  // INDESIGN_APP_NAME, else the newest running InDesign, else the newest installed (lib/app-name.js).
+  // Looked up again after 10 s, so starting or quitting a version is noticed without a server restart.
   get appName() {
-    return process.env.INDESIGN_APP_NAME || 'Adobe InDesign 2026';
+    if (process.env.INDESIGN_APP_NAME) return process.env.INDESIGN_APP_NAME;
+    const now = Date.now();
+    if (!this._appNameAt || now - this._appNameAt > 10000) {
+      this._appNameCached = resolveAppName();
+      this._appNameAt = now;
+    }
+    return this._appNameCached;
   }
 
   // Remove kept debug scripts older than three days
@@ -2948,7 +2957,9 @@ CAUTION: Only do this if you understand the risks and have verified the operatio
       shape.geometricBounds = [${ny}, ${nx}, ${ny + nh}, ${nx + nw}];
       ${radius > 0 ? `shape.topLeftCornerRadius = shape.topRightCornerRadius = shape.bottomLeftCornerRadius = shape.bottomRightCornerRadius = ${radius}; shape.topLeftCornerOption = shape.topRightCornerOption = shape.bottomLeftCornerOption = shape.bottomRightCornerOption = CornerOptions.ROUNDED_CORNER;` : ''}
       ${fillColor ? 'shape.fillColor = fill;' : ''}
-      ${strokeColor ? `shape.strokeColor = stroke; shape.strokeWeight = "${this.jsNum(strokeWidth, 'strokeWidth')}pt";` : ''}
+      ${strokeColor ? (String(strokeColor).toLowerCase() === 'none'
+        ? 'shape.strokeColor = stroke;'   // None also sets the weight to 0 (setting weight 0 afterwards brings back a 1 pt stroke in 2026)
+        : `shape.strokeColor = stroke; shape.strokeWeight = "${this.jsNum(strokeWidth, 'strokeWidth')}pt";`) : ''}
       "${label} created: " + __describe(shape);
     `;
 
@@ -2976,7 +2987,8 @@ CAUTION: Only do this if you understand the risks and have verified the operatio
     if (has(a.tracking)) lines.push(`pStyle.tracking = ${this.jsNum(a.tracking, 'tracking')};`);
     if (has(a.kerning)) {
       if (!['Metrics', 'Optical'].includes(a.kerning)) throw new Error(`Invalid kerning: ${a.kerning} (use Metrics or Optical)`);
-      lines.push(`pStyle.kerningMethod = ${this.jsStr(a.kerning)};`);
+      // "$ID/..." is the language-independent name (German InDesign only accepts "Optisch" / "Metrisch" otherwise)
+      lines.push(`pStyle.kerningMethod = ${this.jsStr('$ID/' + a.kerning)};`);
     }
     if (has(a.spaceBefore)) lines.push(`pStyle.spaceBefore = "${this.jsNum(a.spaceBefore, 'spaceBefore')}mm";`);
     if (has(a.spaceBeforePt)) lines.push(`pStyle.spaceBefore = "${this.jsNum(a.spaceBeforePt, 'spaceBeforePt')}pt";`);
@@ -2994,7 +3006,8 @@ CAUTION: Only do this if you understand the risks and have verified the operatio
     if (has(a.textColor)) lines.push(`pStyle.fillColor = __swatch(doc, ${this.jsStr(a.textColor)});`);
     if (has(a.keepWithPrevious)) lines.push(`pStyle.keepWithPrevious = ${a.keepWithPrevious ? 'true' : 'false'};`);
     if (has(a.composer)) {
-      const composers = { paragraph: 'Adobe Paragraph Composer', 'single-line': 'Adobe Single-line Composer' };
+      // key strings: the composer names are localised ("Adobe Ein-Zeilen-Setzer" in German)
+      const composers = { paragraph: '$ID/HL Composer', 'single-line': '$ID/HL Single' };
       if (!composers[a.composer]) throw new Error(`Invalid composer: ${a.composer} (use paragraph or single-line)`);
       lines.push(`pStyle.composer = ${this.jsStr(composers[a.composer])};`);
     }
@@ -3372,17 +3385,22 @@ CAUTION: Only do this if you understand the risks and have verified the operatio
     const validatedPath = this.validateFilePath(filePath);
     this.parsePageRange(pageRange); // validate early
 
+    // Built-in preset names are localised and have no key strings: try the English and the German name
+    const HQ = ['[High Quality Print]', '[Qualitativ hochwertiger Druck]'];
+    const PRESS = ['[Press Quality]', '[Druckausgabequalität]'];
+    const SMALL = ['[Smallest File Size]', '[Kleinste Dateigröße]'];
     const aliases = {
-      Print: '[High Quality Print]',
-      HighQualityPrint: '[High Quality Print]',
-      PressQuality: '[Press Quality]',
-      Web: '[Smallest File Size]',
-      SmallestFileSize: '[Smallest File Size]',
+      Print: HQ,
+      HighQualityPrint: HQ,
+      PressQuality: PRESS,
+      Web: SMALL,
+      SmallestFileSize: SMALL,
       PDFX1a: '[PDF/X-1a:2001]',
       PDFX3: '[PDF/X-3:2002]',
       PDFX4: '[PDF/X-4:2008]',
     };
-    const presetName = aliases[preset] || preset;
+    const candidates = [].concat(aliases[preset] || preset, aliases[preset] ? [] : (Object.values(aliases).find((c) => Array.isArray(c) && c.includes(preset)) || []));
+    const presetName = candidates[0];
     // Page numbers are positions in the document (1 = first page); they are sent to InDesign as absolute
     // page numbers ("+2-+3"), so custom numbering, sections and repeated page names cannot change the meaning.
     const positions = this.parsePageRange(pageRange);
@@ -3390,7 +3408,8 @@ CAUTION: Only do this if you understand the risks and have verified the operatio
 
     const script = `
       var doc = __requireDoc();
-      var base = app.pdfExportPresets.itemByName(${this.jsStr(presetName)});
+      var candidates = ${this.jsJson(candidates)}, base = null;
+      for (var ci = 0; ci < candidates.length && !(base && base.isValid); ci++) base = app.pdfExportPresets.itemByName(candidates[ci]);
       if (!base.isValid) {
         var names = [];
         for (var i = 0; i < app.pdfExportPresets.length; i++) names.push(app.pdfExportPresets[i].name);

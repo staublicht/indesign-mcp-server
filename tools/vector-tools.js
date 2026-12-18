@@ -5,6 +5,7 @@
 // Coordinates are millimetres, origin at the top-left of the page's trim area (negative values
 // reach into the bleed). Objects are addressed by their stable `id`.
 
+import { TARGET_PROPS, targetScript } from '../lib/targets.js';
 import { jsStr, jsJson, jsNum, jsEnum } from '../lib/script-runtime.js';
 import { svgPathToSubpaths, fitSubpaths, polygonPoints } from '../lib/svg-path.js';
 
@@ -174,6 +175,7 @@ export function createVectorTools(server) {
           pageIndex: STYLE_PROPS.pageIndex,
           name: STYLE_PROPS.name,
           label: STYLE_PROPS.label,
+          ...TARGET_PROPS,
         },
         required: ['x1', 'y1', 'x2', 'y2'],
       },
@@ -544,7 +546,7 @@ export function createVectorTools(server) {
       }
       "Line created: " + __describePath(item) + "\\n" + __fmtPoints(item.paths[0]);
     `;
-    return fmt(await run(script), 'Create Line');
+    return fmt(await run(targetScript(args, script)), 'Create Line');
   };
 
   handlers.create_polygon = async (args) => {

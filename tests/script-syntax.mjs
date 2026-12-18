@@ -79,6 +79,7 @@ const sample = (key, spec, mode) => {
     case 'boolean': return mode !== 'last';
     case 'array':
       if (spec.items?.type === 'array') return [['a', 'b'], ['c', null]];
+      if (spec.items?.type === 'object') return [Object.fromEntries(Object.entries(spec.items.properties || {}).map(([k, v]) => [k, sample(k, v, mode)]))];
       return [1, 2, 3, 4].slice(0, /rgb/.test(key) ? 3 : 4);
     case 'object': return { h1: NASTY };
     default: return 'x';
@@ -91,6 +92,20 @@ const variants = (tool) => {
   const list = [];
   const build = (keys, mode) => Object.fromEntries(keys.map((k) => [k, sample(k, props[k], mode)]));
   list.push(build(required, 'first'));
+  // tokens, masters and layers (scripts that differ from the plain variants)
+  const extra = {
+    create_text_frame: [{ content: 'Seite <?page_number?> von <?last_page?> <?var:Na"me?> <?? lit', master: 'A-Master', layer: NASTY, columns: 2, columnGutter: 4 },
+      { content: '<?section_marker?>', masterSide: 'left', master: 'A' }],
+    edit_text_frame: [{ frameId: 3, content: '<?next_page?><?previous_page?>' }],
+    set_story: [{ frameId: 3, paragraphs: [{ style: 'H', text: 'a <?page_number?>\nb' }, { style: NASTY, text: NASTY, characterStyle: NASTY }] }],
+    create_rectangle: [{ x: 1, y: 2, width: 3, height: 4, master: NASTY, layer: NASTY }],
+    create_ellipse: [{ x: 1, y: 2, width: 3, height: 4, layer: NASTY }],
+    create_line: [{ x1: 1, y1: 2, x2: 3, y2: 4, master: NASTY, masterSide: 'right' }],
+    place_image: [{ imagePath: path.join(TMP, 'file.jpg'), master: NASTY, layer: NASTY }, { imagePath: path.join(TMP, 'file.jpg'), createFrame: false, master: 'A' }],
+    override_master_item: [{ pageIndex: 0, itemId: 5 }, { pageIndex: 0, all: true }],
+    insert_text_variable: [{ variable: NASTY, frameId: 3, offset: 2 }, { variable: NASTY, frameId: 3, position: 'start' }],
+  };
+  list.push(...(extra[tool.name] || []));
   list.push(build(Object.keys(props), 'first'));
   list.push(build(Object.keys(props), 'last'));
   for (const [k, spec] of Object.entries(props)) {

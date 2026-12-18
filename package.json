@@ -1,15 +1,15 @@
 {
   "name": "indesign-mcp-server",
   "version": "1.1.0",
-  "description": "A comprehensive Model Context Protocol (MCP) server for Adobe InDesign automation with 94 tools",
+  "description": "A comprehensive Model Context Protocol (MCP) server for Adobe InDesign automation with 113 tools",
   "main": "index.js",
   "type": "module",
   "scripts": {
     "start": "node index.js",
     "dev": "node --inspect index.js",
-    "test": "node tests/svg-path.test.mjs && node tests/batch-and-groups.test.mjs && node tests/script-syntax.mjs && node tests/run-tests.mjs",
+    "test": "node tests/svg-path.test.mjs && node tests/batch-and-groups.test.mjs && node tests/tokens-and-queue.test.mjs && node tests/script-syntax.mjs && node tests/run-tests.mjs",
     "test:live": "node tests/run-tests.mjs",
-    "test:offline": "node tests/svg-path.test.mjs && node tests/batch-and-groups.test.mjs && node tests/script-syntax.mjs",
+    "test:offline": "node tests/svg-path.test.mjs && node tests/batch-and-groups.test.mjs && node tests/tokens-and-queue.test.mjs && node tests/script-syntax.mjs",
     "test:scripts": "node tests/script-syntax.mjs",
     "docs": "node scripts/generate-tool-docs.mjs"
   },

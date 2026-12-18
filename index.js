@@ -8,7 +8,8 @@ import {
   ListToolsRequestSchema,
   McpError,
 } from '@modelcontextprotocol/sdk/types.js';
-import { execSync } from 'child_process';
+import { execFile } from 'child_process';
+import { AsyncLocalStorage } from 'async_hooks';
 import fs from 'fs';
 import path from 'path';
 import os from 'os';
@@ -18,12 +19,19 @@ import { createExtraTools } from './tools/extra-tools.js';
 import { createVectorTools } from './tools/vector-tools.js';
 import { createGraphicsTools } from './tools/graphics-tools.js';
 import { createResourceTools } from './tools/resource-tools.js';
+import { createLayoutTools } from './tools/layout-tools.js';
 import { toolFilter } from './lib/tool-groups.js';
+import { parseTokens, hasTokens, mapTextSegments, TOKEN_HELP } from './lib/text-tokens.js';
+import { TARGET_PROPS, targetScript } from './lib/targets.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const BATCH_MAX_STEPS = 50;
+// Per-call time limit for one InDesign script (INDESIGN_TIMEOUT_MS, default 120 s)
+const SCRIPT_TIMEOUT_MS = Number(process.env.INDESIGN_TIMEOUT_MS) > 0 ? Number(process.env.INDESIGN_TIMEOUT_MS) : 120000;
+// The request a tool call belongs to (its cancellation signal), available to the script queue
+const callContext = new AsyncLocalStorage();
 
 const PACKAGE_VERSION = (() => {
   try { return JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf8')).version; } catch { return '0.0.0'; }
@@ -52,7 +60,7 @@ export class InDesignMCPServer {
     ];
 
     // Tool modules contribute their own definitions and handlers
-    const modules = [createExtraTools(this), createVectorTools(this), createGraphicsTools(this), createResourceTools(this)];
+    const modules = [createExtraTools(this), createVectorTools(this), createGraphicsTools(this), createResourceTools(this), createLayoutTools(this)];
     this.extra = {
       definitions: modules.flatMap((m) => m.definitions),
       handlers: Object.assign({}, ...modules.map((m) => m.handlers)),
@@ -293,7 +301,7 @@ CAUTION: Only do this if you understand the risks and have verified the operatio
             properties: {
               position: { type: 'string', enum: ['before', 'after', 'end'], default: 'end' },
               pageIndex: { type: 'number', description: 'Reference page index (for before/after)' },
-              masterPage: { type: 'string', description: 'Master page to apply' },
+              masterPage: { type: 'string', description: 'Master to apply: full name ("A-Master"), its prefix ("A") or "none". Error with the list of masters if it does not exist.' },
             },
           },
         },
@@ -470,7 +478,7 @@ CAUTION: Only do this if you understand the risks and have verified the operatio
         },
         {
           name: 'create_text_frame',
-          description: 'Create a text frame (mm, origin top-left of the page trim). Only parameters you pass are applied as local formatting; defaults (Helvetica Neue 12 pt, Black, left) are used only when no paragraphStyle is given. Returns the frame id and whether the text overflows. In content, "\\n" makes a paragraph break unless lineBreak is "forced"; "<br>" always makes a forced line break (Shift+Enter).',
+          description: `Create a text frame (mm, origin top-left of the page trim). Only parameters you pass are applied as local formatting; defaults (Helvetica Neue 12 pt, Black, left) are used only when no paragraphStyle is given. Returns the frame id and whether the text overflows. In content, "\\n" makes a paragraph break unless lineBreak is "forced"; "<br>" always makes a forced line break (Shift+Enter). ${TOKEN_HELP} Example footer: "Seite <?page_number?> von <?last_page?>". With master the frame is created on a master page, so page-number tokens show each page's own number.`,
           inputSchema: {
             type: 'object',
             properties: {
@@ -488,13 +496,16 @@ CAUTION: Only do this if you understand the risks and have verified the operatio
               alignment: { type: 'string', enum: ['LEFT_ALIGN', 'CENTER_ALIGN', 'RIGHT_ALIGN', 'JUSTIFY'], description: 'Paragraph alignment (local override)' },
               paragraphStyle: { type: 'string', description: 'Paragraph style name to apply (error if missing)' },
               characterStyle: { type: 'string', description: 'Character style name to apply to all text' },
+              columns: { type: 'number', description: 'Number of text columns (1-40)' },
+              columnGutter: { type: 'number', description: 'Space between columns in mm' },
+              ...TARGET_PROPS,
             },
             required: ['content'],
           },
         },
         {
           name: 'edit_text_frame',
-          description: 'Edit a text frame. Setting content replaces the whole story. Returns whether the text overflows. Use frameId (from create_text_frame / list_text_frames) or pageIndex + frameIndex.',
+          description: `Edit a text frame. Setting content replaces the whole story. Returns whether the text overflows. Use frameId (from create_text_frame / list_text_frames) or pageIndex + frameIndex. ${TOKEN_HELP}`,
           inputSchema: {
             type: 'object',
             properties: {
@@ -546,6 +557,7 @@ CAUTION: Only do this if you understand the risks and have verified the operatio
               contentOffsetY: { type: 'number', description: 'Move the image inside the frame by this many mm (after fitting)' },
               contentScale: { type: 'number', description: 'Scale the image content to this percentage (after fitting)' },
               createFrame: { type: 'boolean', description: 'Create a frame first (false = place at x,y with its own size)', default: true },
+              ...TARGET_PROPS,
             },
             required: ['imagePath'],
           },
@@ -565,6 +577,7 @@ CAUTION: Only do this if you understand the risks and have verified the operatio
               strokeColor: { type: 'string', description: 'Stroke color' },
               strokeWidth: { type: 'number', description: 'Stroke width in points', default: 1 },
               cornerRadius: { type: 'number', description: 'Corner radius in mm', default: 0 },
+              ...TARGET_PROPS,
             },
             required: ['x', 'y', 'width', 'height'],
           },
@@ -583,6 +596,7 @@ CAUTION: Only do this if you understand the risks and have verified the operatio
               fillColor: { type: 'string', description: 'Fill color' },
               strokeColor: { type: 'string', description: 'Stroke color' },
               strokeWidth: { type: 'number', description: 'Stroke width in points', default: 1 },
+              ...TARGET_PROPS,
             },
             required: ['x', 'y', 'width', 'height'],
           },
@@ -1042,7 +1056,7 @@ CAUTION: Only do this if you understand the risks and have verified the operatio
       tools: listedDefinitions(),
     }));
 
-    this.server.setRequestHandler(CallToolRequestSchema, async (request) => {
+    this.server.setRequestHandler(CallToolRequestSchema, (request, extra) => callContext.run({ signal: extra?.signal }, async () => {
       const { name } = request.params;
       let args = request.params.arguments;
 
@@ -1056,7 +1070,7 @@ CAUTION: Only do this if you understand the risks and have verified the operatio
       } catch (error) {
         throw new McpError(ErrorCode.InternalError, `Error executing tool ${name}: ${error.message}`);
       }
-    });
+    }));
   }
 
   // Run one already validated tool call
@@ -1215,15 +1229,19 @@ CAUTION: Only do this if you understand the risks and have verified the operatio
     const file = path.join(this.scriptDir, `applescript_${Date.now()}_${Math.random().toString(36).slice(2)}.scpt`);
     fs.writeFileSync(file, script, 'utf8');
     try {
-      const result = execSync(`osascript ${JSON.stringify(file)}`, {
-        encoding: 'utf8',
-        timeout: 60000,
-        stdio: ['ignore', 'pipe', 'pipe'],
+      // Asynchronous, so the server keeps reading requests (and cancellations) while InDesign works
+      const result = await new Promise((resolve, reject) => {
+        execFile('osascript', [file], { encoding: 'utf8', timeout: SCRIPT_TIMEOUT_MS, maxBuffer: 64 * 1024 * 1024 }, (error, stdout, stderr) => {
+          if (error) { error.stderr = stderr; reject(error); } else resolve(stdout);
+        });
       });
       fs.unlinkSync(file);
       return result.trim();
     } catch (error) {
-      const err = new Error(describeOsascriptError(error));
+      const timedOut = error && (error.killed || error.signal === 'SIGTERM');
+      const err = new Error(timedOut
+        ? `InDesign did not finish within ${Math.round(SCRIPT_TIMEOUT_MS / 1000)} s (is a dialog open in InDesign?). The script may have partly run or may still be running: check the document (e.g. list_page_items) before retrying. Raise the limit with INDESIGN_TIMEOUT_MS.`
+        : describeOsascriptError(error));
       err.debugFile = file;
       throw err;
     }
@@ -1232,7 +1250,12 @@ CAUTION: Only do this if you understand the risks and have verified the operatio
   // Run ExtendScript in InDesign and return the script's last expression as a string.
   // Calls are serialised: InDesign handles one script at a time.
   executeInDesignScript(script) {
-    const run = () => this._runInDesignScript(script);
+    const signal = callContext.getStore()?.signal;
+    const run = () => {
+      // A call the client cancelled while it waited in the queue never starts: nothing was changed
+      if (signal?.aborted) throw new Error('Cancelled by the client before it started; nothing was changed in InDesign.');
+      return this._runInDesignScript(script);
+    };
     const next = (this._queue || Promise.resolve()).then(run, run);
     this._queue = next.catch(() => {});
     return next;
@@ -1625,34 +1648,22 @@ CAUTION: Only do this if you understand the risks and have verified the operatio
   // =================== PAGE MANAGEMENT ===================
   async addPage(args) {
     const { position = 'end', pageIndex, masterPage } = args;
-    
+    if (!['before', 'after', 'end'].includes(position)) throw new Error(`Invalid position: ${position} (use before, after or end)`);
+    const ref = position === 'end' ? null : this.jsNum(pageIndex ?? 0, 'pageIndex');
+
     const script = `
-      if (app.documents.length === 0) {
-        "No document open";
-      } else {
-        var doc = app.activeDocument;
-        try {
-          var newPage;
-          
-          ${position === 'end' ? `
-            newPage = doc.pages.add();
-          ` : `
-            var refPage = doc.pages[${pageIndex || 0}];
-            newPage = doc.pages.add(${position === 'before' ? 'LocationOptions.BEFORE' : 'LocationOptions.AFTER'}, refPage);
-          `}
-          
-          ${masterPage ? `
-            var master = doc.masterSpreads.itemByName(${this.jsStr(masterPage)});
-            if (master.isValid) {
-              newPage.appliedMaster = master;
-            }
-          ` : ''}
-          
-          "Page added at position " + (newPage.documentOffset + 1) + ". Total pages: " + doc.pages.length;
-        } catch (e) {
-          "Error adding page: " + e.message;
-        }
-      }
+      var doc = __requireDoc();
+      var master = ${masterPage ? `__isNoneMaster(${this.jsStr(masterPage)}) ? NothingEnum.NOTHING : __master(doc, ${this.jsStr(masterPage)})` : 'null'};
+      var newPage;
+      ${position === 'end' ? `
+        newPage = doc.pages.add();
+      ` : `
+        newPage = doc.pages.add(${position === 'before' ? 'LocationOptions.BEFORE' : 'LocationOptions.AFTER'}, __page(doc, ${ref}));
+      `}
+      if (master !== null) newPage.appliedMaster = master;
+      var am = newPage.appliedMaster;
+      "Page added at position " + (newPage.documentOffset + 1) + ". Total pages: " + doc.pages.length +
+        " (page id=" + newPage.id + " name=" + newPage.name + " master=" + (am && am.isValid ? am.name : "[None]") + ")";
     `;
 
     const result = await this.executeInDesignScript(script);
@@ -1795,16 +1806,16 @@ CAUTION: Only do this if you understand the risks and have verified the operatio
       
       ${wantsFrame ? `
         frame = ${this.frameExpr(args)};
-        textContent = frame.parentStory.contents;
+        textContent = __storyText(frame.parentStory);
         source = "Text frame id " + frame.id;
       ` : `
         // No frame given: use the selection
         if (app.selection.length > 0) {
           var sel = app.selection[0];
           if (sel.constructor.name === "TextFrame") {
-            frame = sel; textContent = sel.parentStory.contents; source = "Selected text frame id " + sel.id;
+            frame = sel; textContent = __storyText(sel.parentStory); source = "Selected text frame id " + sel.id;
           } else if (sel.parentTextFrames && sel.parentTextFrames.length > 0) {
-            frame = sel.parentTextFrames[0]; textContent = frame.parentStory.contents; source = "Text frame id " + frame.id + " (from selected text)";
+            frame = sel.parentTextFrames[0]; textContent = __storyText(frame.parentStory); source = "Text frame id " + frame.id + " (from selected text)";
           } else {
             throw new Error("Selected object (" + sel.constructor.name + ") has no text. Select a text frame or pass frameId / frameIndex.");
           }
@@ -2673,7 +2684,9 @@ CAUTION: Only do this if you understand the risks and have verified the operatio
       alignment,
       paragraphStyle,
       characterStyle,
-      lineBreak = 'paragraph'
+      lineBreak = 'paragraph',
+      columns,
+      columnGutter
     } = args;
 
     if (content === undefined || content === null) {
@@ -2685,6 +2698,11 @@ CAUTION: Only do this if you understand the risks and have verified the operatio
     const nh = this.jsNum(height, 'height');
     const pageIdx = this.jsNum(pageIndex, 'pageIndex');
     const text = this.toInDesignText(content, lineBreak);
+    const segs = hasTokens(content) ? mapTextSegments(parseTokens(content), (t) => this.toInDesignText(t, lineBreak)) : null;
+    const cols = columns !== undefined ? this.jsNum(columns, 'columns') : undefined;
+    if (cols !== undefined && !(Number.isInteger(cols) && cols >= 1 && cols <= 40)) throw new Error('columns must be a whole number from 1 to 40');
+    const gutter = columnGutter !== undefined ? this.jsNum(columnGutter, 'columnGutter') : undefined;
+    if (gutter !== undefined && gutter < 0) throw new Error('columnGutter must not be negative');
 
     // Direct formatting would override a paragraph style, so the old defaults are only
     // used when no style is requested. Values the caller passed always apply (and must be valid).
@@ -2702,10 +2720,13 @@ CAUTION: Only do this if you understand the risks and have verified the operatio
       var cStyle = ${characterStyle ? `__cstyle(doc, ${this.jsStr(characterStyle)})` : 'null'};
       var notes = [];
       
+      ${segs ? `__checkSegments(doc, ${this.jsJson(segs)});` : ''}
       var frame = page.textFrames.add();
       try {
         frame.geometricBounds = [${ny}, ${nx}, ${ny + nh}, ${nx + nw}];
-        frame.contents = ${this.jsStr(text)};
+        ${cols !== undefined ? `frame.textFramePreferences.textColumnCount = ${cols};` : ''}
+        ${gutter !== undefined ? `frame.textFramePreferences.textColumnGutter = ${gutter};` : ''}
+        ${segs ? `__appendSegments(doc, frame.parentStory, ${this.jsJson(segs)});` : `frame.contents = ${this.jsStr(text)};`}
         var story = frame.parentStory;
         var range = story.texts[0];
         
@@ -2735,24 +2756,26 @@ CAUTION: Only do this if you understand the risks and have verified the operatio
       }
       
       var b = frame.geometricBounds;
-      "Text frame created: id=" + frame.id + " page=" + (${pageIdx} + 1) + " x=" + __r(b[1]) + " y=" + __r(b[0]) + " w=" + __r(b[3] - b[1]) + " h=" + __r(b[2] - b[0]) +
+      "Text frame created: id=" + frame.id + " " + __where(page) + " x=" + __r(b[1]) + " y=" + __r(b[0]) + " w=" + __r(b[3] - b[1]) + " h=" + __r(b[2] - b[0]) +
+        (${cols !== undefined || gutter !== undefined ? 'true' : 'false'} ? " columns=" + frame.textFramePreferences.textColumnCount + " gutter=" + __r(frame.textFramePreferences.textColumnGutter) : "") +
         " paragraphs=" + story.paragraphs.length + " " + __overflowNote(frame) + (notes.length ? " (" + notes.join("; ") + ")" : "");
     `;
 
-    const result = await this.executeInDesignScript(script);
+    const result = await this.executeInDesignScript(targetScript(args, script));
     return this.formatResponse(result, "Create Text Frame");
   }
 
   async editTextFrame(args) {
     const { content, fontSize, fontFamily, fontStyle = 'Regular', textColor, alignment, lineBreak = 'paragraph' } = args;
     const text = content !== undefined ? this.toInDesignText(content, lineBreak) : undefined;
+    const segs = content !== undefined && hasTokens(content) ? mapTextSegments(parseTokens(content), (t) => this.toInDesignText(t, lineBreak)) : null;
 
     const script = `
       var doc = __requireDoc();
       var frame = ${this.frameExpr(args)};
       var story = frame.parentStory;
       
-      ${text !== undefined ? `
+      ${segs ? `__setStorySegments(doc, story, ${this.jsJson(segs)});` : text !== undefined ? `
         // Replace the whole story, not just the first paragraph
         var newText = ${this.jsStr(text)};
         story.contents = newText;
@@ -2894,7 +2917,7 @@ CAUTION: Only do this if you understand the risks and have verified the operatio
       "Image placed: " + imageFile.name + " - " + __describe(rect);
     `;
 
-    const result = await this.executeInDesignScript(script);
+    const result = await this.executeInDesignScript(targetScript(args, script));
     return this.formatResponse(result, "Place Image");
   }
 
@@ -2929,7 +2952,7 @@ CAUTION: Only do this if you understand the risks and have verified the operatio
       "${label} created: " + __describe(shape);
     `;
 
-    const result = await this.executeInDesignScript(script);
+    const result = await this.executeInDesignScript(targetScript(args, script));
     return this.formatResponse(result, `Create ${label}`);
   }
 

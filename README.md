@@ -1,6 +1,6 @@
 # InDesign MCP Server
 
-A comprehensive **Model Context Protocol (MCP) server** for **Adobe InDesign automation** with **95 tools**. This server enables AI assistants like Claude to directly control Adobe InDesign, automating complex publishing workflows, document creation, and professional layout tasks.
+A comprehensive **Model Context Protocol (MCP) server** for **Adobe InDesign automation** with **113 tools**. This server enables AI assistants like Claude to directly control Adobe InDesign, automating complex publishing workflows, document creation, and professional layout tasks.
 
 ## 🚀 Features
 
@@ -83,7 +83,8 @@ Add the server to your MCP client configuration (e.g., Claude Desktop):
 |---|---|
 | `INDESIGN_APP_NAME` | Application name, default `Adobe InDesign 2026` |
 | `INDESIGN_ALLOWED_DIRS` | Extra folders (colon-separated) the tools may read and write, besides your home folder and `/Users/Shared` |
-| `INDESIGN_TOOLS` | Only list some tool groups, so the model reads a shorter tool list. Comma-separated groups and/or single tool names, e.g. `documents,pages,text,styles,inspect`. Groups: `documents`, `pages`, `inspect`, `text`, `typography`, `styles`, `vector`, `fill`, `objects`, `images`, `colour`, `tables`, `layers`, `export`, `utilities`. `batch` is always listed. Unset or `all` = every tool. |
+| `INDESIGN_TOOLS` | Only list some tool groups, so the model reads a shorter tool list. Comma-separated groups and/or single tool names, e.g. `documents,pages,text,styles,inspect`. Groups: `documents`, `pages`, `inspect`, `masters`, `text`, `typography`, `styles`, `vector`, `fill`, `objects`, `images`, `colour`, `tables`, `layers`, `export`, `utilities`. `batch` is always listed. Unset or `all` = every tool. |
+| `INDESIGN_TIMEOUT_MS` | Time limit for one InDesign script, default `120000`. A call that hits it reports that it may have partly run. |
 | `INDESIGN_ALLOW_ARBITRARY_CODE` | `1` enables `execute_indesign_code` (off by default) |
 
 ### 4. Start Adobe InDesign
@@ -175,6 +176,11 @@ New swatches default to **CMYK** (0-100). `hex` or RGB values are converted to C
 - `export_images` writes `<document>_page<N>.png|jpg` per page (N = the position) at the requested dpi and lists every file it wrote and the pages it exported.
 - Both tools overwrite files and therefore require `confirmDestructive: true`.
 
+### Master pages and page numbers
+- Items go on a master with the normal create tools and `master` (`"A-Master"` or just `"A"`): `create_text_frame`, `create_rectangle`, `create_ellipse`, `create_line`, `place_image`. On a two-page master `masterSide` picks `left`, `right` or `both` (default: one item on each page, same position). `layer` puts the item on a layer. Master items appear on every page that uses the master; `override_master_item` detaches one onto a page.
+- Page-number characters are written as tokens in text: `"Seite <?page_number?> von <?last_page?>"`. Also `<?next_page?>`, `<?previous_page?>`, `<?section_marker?>` and `<?var:Name?>` for any text variable. `<??` is a literal `<?`; any other `<?` is an error. `get_text_content` shows these characters as the same tokens: the number itself only exists when the page is drawn (check with `render_preview` or `export_pdf`).
+- `set_page_numbering` starts sections (start number, style, prefix, marker). Positions in `pageIndex` / `pageRange` never change with numbering.
+
 ### Batch
 `batch` runs a list of tool calls (`[{ "tool": ..., "arguments": {...} }]`) in one request and returns one result line per step. That saves a model round trip per step for sequences that need no decision in between. Every step is validated before the first one runs, each runs exactly like a direct call (including `confirmDestructive`), and the batch stops at the first failure unless `continueOnError: true`. `batch` and `execute_indesign_code` cannot be steps.
 
@@ -186,7 +192,7 @@ New swatches default to **CMYK** (0-100). `hex` or RGB values are converted to C
 ## 🛠️ Tool reference
 
 <!-- TOOLS:START -->
-_95 tools. Generated from the server's tool schemas by `npm run docs`._
+_113 tools. Generated from the server's tool schemas by `npm run docs`._
 
 ### Documents
 
@@ -282,7 +288,7 @@ Add a new page to the document
 |---|---|---|
 | `position` | `before` \| `after` \| `end` |  Default: `"end"`. |
 | `pageIndex` | number | Reference page index (for before/after) |
-| `masterPage` | string | Master page to apply |
+| `masterPage` | string | Master to apply: full name ("A-Master"), its prefix ("A") or "none". Error with the list of masters if it does not exist. |
 
 #### `delete_page`
 
@@ -352,11 +358,104 @@ Full details of an object: type, page, geometry (mm), rotation, fill (swatch, ti
 | `pageIndex` | number | Page index (0-based); only used with index |
 | `index` | number | Position in list_page_items for that page (shifts when objects are added or reordered) |
 
+### Master pages, sections and page numbers
+
+#### `list_master_spreads`
+
+List the master spreads: name, prefix, number of pages, the master it is based on, which document pages use it (positions, 1 = first page) and the items on it with their ids. To put items on a master use create_text_frame, create_rectangle, create_ellipse, create_line or place_image with the master parameter.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `includeItems` | boolean | List the items on each master Default: `true`. |
+
+#### `create_master_spread`
+
+Create a master spread. Its name is prefix + "-" + name (e.g. "B-Article"). Optionally based on another master (inherits its items) and with its own margins/columns (set_master_margins_columns). Returns the master name and its page ids.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `prefix` *(required)* | string | Prefix (1-4 characters), e.g. "B"; must not be in use |
+| `name` | string | Base name, e.g. "Article" Default: `"Master"`. |
+| `pages` | number | Pages in the spread (1-10). Default: 2 for facing-page documents, else 1 |
+| `basedOn` | string | Parent master (name or prefix) whose items this one shows |
+
+#### `rename_master_spread`
+
+Change the prefix and/or base name of a master spread. Pages keep using it.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `master` *(required)* | string | Master to rename (name such as "A-Master", or its prefix) |
+| `newPrefix` | string | New prefix (1-4 characters) |
+| `newName` | string | New base name |
+
+#### `delete_master_spread`
+
+Delete a master spread with its items. Pages that used it get no master ([None]); masters based on it lose their parent. Requires confirmDestructive; the result lists the affected pages.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `master` *(required)* | string | Master to delete (name or prefix) |
+| `confirmDestructive` | boolean | REQUIRED: confirm deleting the master and its items Default: `false`. |
+
+#### `apply_master_to_pages`
+
+Apply a master to pages. pageRange uses positions (1 = first page): "all", "3", "2-4" or "1,3-5". master "none" removes the master from the pages.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `master` *(required)* | string | Master name ("A-Master"), its prefix ("A"), or "none" |
+| `pageRange` | string | Pages by position: "all", "3", "2-4", "1,3-5" Default: `"all"`. |
+
+#### `set_master_margins_columns`
+
+Set margins (mm), column count and gutter (mm) of a master's pages. Document pages that use the master follow unless their own margins were changed. In facing-page documents left = inside and right = outside.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `master` *(required)* | string | Master name or prefix |
+| `masterSide` | `both` \| `left` \| `right` | Which page of a two-page master Default: `"both"`. |
+| `top` | number | Top margin in mm |
+| `bottom` | number | Bottom margin in mm |
+| `left` | number | Left (inside) margin in mm |
+| `right` | number | Right (outside) margin in mm |
+| `columns` | number | Number of columns (1-40) |
+| `columnGutter` | number | Column gutter in mm |
+
+#### `override_master_item`
+
+Detach master items onto a document page so they can be edited there (InDesign "Override"). Give itemId (an item on the master, see list_master_spreads) or all=true for every master item on that page. Returns the ids of the new page items.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `pageIndex` *(required)* | number | Document page (0-based) |
+| `itemId` | number | Id of the item on the master |
+| `all` | boolean | Override every master item shown on the page Default: `false`. |
+
+#### `set_page_numbering`
+
+Start a numbering section at a page (or change the section that starts there): start number, style, prefix and section marker (the text of <?section_marker?>). Without startNumber, numbering continues from the previous section. Page positions in other tools (pageIndex, pageRange) do not change.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `pageIndex` | number | First page of the section (0-based) Default: `0`. |
+| `startNumber` | number | Number of that page (omit to continue the previous section) |
+| `style` | `arabic` \| `upper_roman` \| `lower_roman` \| `upper_letters` \| `lower_letters` | Numbering style Default: `"arabic"`. |
+| `prefix` | string | Section prefix (e.g. "A-") |
+| `includePrefix` | boolean | Show the prefix in page numbers Default: `false`. |
+| `marker` | string | Section marker text |
+
+#### `list_sections`
+
+List the numbering sections: first page (position), number of pages, start number, style, prefix and marker.
+
+_No parameters._
+
 ### Text frames and content
 
 #### `create_text_frame`
 
-Create a text frame (mm, origin top-left of the page trim). Only parameters you pass are applied as local formatting; defaults (Helvetica Neue 12 pt, Black, left) are used only when no paragraphStyle is given. Returns the frame id and whether the text overflows. In content, "\n" makes a paragraph break unless lineBreak is "forced"; "<br>" always makes a forced line break (Shift+Enter).
+Create a text frame (mm, origin top-left of the page trim). Only parameters you pass are applied as local formatting; defaults (Helvetica Neue 12 pt, Black, left) are used only when no paragraphStyle is given. Returns the frame id and whether the text overflows. In content, "\n" makes a paragraph break unless lineBreak is "forced"; "<br>" always makes a forced line break (Shift+Enter). Tokens: <?page_number?>, <?next_page?>, <?previous_page?>, <?section_marker?>, <?last_page?> (total pages), <?var:Name?> (text variable); write <?? for a literal "<?". Example footer: "Seite <?page_number?> von <?last_page?>". With master the frame is created on a master page, so page-number tokens show each page's own number.
 
 | Parameter | Type | Description |
 |---|---|---|
@@ -374,10 +473,15 @@ Create a text frame (mm, origin top-left of the page trim). Only parameters you 
 | `alignment` | `LEFT_ALIGN` \| `CENTER_ALIGN` \| `RIGHT_ALIGN` \| `JUSTIFY` | Paragraph alignment (local override) |
 | `paragraphStyle` | string | Paragraph style name to apply (error if missing) |
 | `characterStyle` | string | Character style name to apply to all text |
+| `columns` | number | Number of text columns (1-40) |
+| `columnGutter` | number | Space between columns in mm |
+| `master` | string | Create on this master instead of a document page ("A-Master", or its prefix "A"); pageIndex is then ignored. Master items appear on every page that uses the master. |
+| `masterSide` | `both` \| `left` \| `right` | For a two-page master: which master page gets the item (both = one item per page, same position on each). Default: `"both"`. |
+| `layer` | string | Layer to create the item on (default: the active layer) |
 
 #### `edit_text_frame`
 
-Edit a text frame. Setting content replaces the whole story. Returns whether the text overflows. Use frameId (from create_text_frame / list_text_frames) or pageIndex + frameIndex.
+Edit a text frame. Setting content replaces the whole story. Returns whether the text overflows. Use frameId (from create_text_frame / list_text_frames) or pageIndex + frameIndex. Tokens: <?page_number?>, <?next_page?>, <?previous_page?>, <?section_marker?>, <?last_page?> (total pages), <?var:Name?> (text variable); write <?? for a literal "<?".
 
 | Parameter | Type | Description |
 |---|---|---|
@@ -391,6 +495,17 @@ Edit a text frame. Setting content replaces the whole story. Returns whether the
 | `fontStyle` | string | Font style used with fontFamily Default: `"Regular"`. |
 | `textColor` | string | Swatch name |
 | `alignment` | `LEFT_ALIGN` \| `CENTER_ALIGN` \| `RIGHT_ALIGN` \| `JUSTIFY` |  |
+
+#### `set_story`
+
+Replace the whole story of a text frame with paragraphs, each with its own paragraph style (and optional character style), e.g. [{ "style": "Heading 3", "text": "Title" }, { "style": "Body", "text": "..." }]. Every style is checked first; nothing changes if one is missing (the error lists the styles). Local formatting is cleared so the styles show. A "\n" inside a paragraph's text is a forced line break. Tokens: <?page_number?>, <?next_page?>, <?previous_page?>, <?section_marker?>, <?last_page?> (total pages), <?var:Name?> (text variable); write <?? for a literal "<?". Reports paragraphs, frames and overflow.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `frameId` | number | Stable id of the text frame (from create_text_frame / list_text_frames). Preferred over frameIndex. |
+| `frameIndex` | number | Index in page.textFrames (0 = frontmost) |
+| `pageIndex` | number | Page index (0-based), used with frameIndex Default: `0`. |
+| `paragraphs` *(required)* | object[] | Paragraphs in order: { style, text, characterStyle? } |
 
 #### `list_text_frames`
 
@@ -456,6 +571,56 @@ Analyze embedded objects (MathML formulas, graphics, etc.) in selected text fram
 | `frameIndex` | number | Text frame index (optional if frame is selected) |
 | `pageIndex` | number | Page index Default: `0`. |
 | `maxObjects` | number | Maximum number of objects to analyze Default: `5`. |
+
+#### `thread_text_frames`
+
+Thread (link) text frames in the given order so the text of the first flows on through the others: frameIds [a, b, c] links a->b->c. Every frame after the first must be empty and not yet threaded. Reports the frames of the story and whether text still overflows.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `frameIds` *(required)* | number[] | Text frame ids in reading order (at least 2) |
+
+#### `list_text_threads`
+
+List the stories that run through more than one text frame: frames in order with their pages, characters, and whether the story overflows. includeSingle lists one-frame stories too.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `includeSingle` | boolean | Also list stories in a single frame Default: `false`. |
+
+#### `list_text_variables`
+
+List the text variables of the document with type, settings and how often each is used. Insert one with the token <?var:Name?> in create_text_frame/edit_text_frame/set_story, or with insert_text_variable.
+
+_No parameters._
+
+#### `create_text_variable`
+
+Create a text variable. Types: custom_text, last_page_number, file_name, creation_date, modification_date, output_date, running_header_paragraph, running_header_character. custom_text uses text; last_page_number counts the whole document (scope document) or the section; dates use format (InDesign date format such as "dd.MM.yyyy"); running headers use style (a paragraph or character style name). For "page X of Y" use the token <?last_page?>, which needs no variable of your own.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `name` *(required)* | string | Variable name (must not exist yet) |
+| `type` *(required)* | `custom_text` \| `last_page_number` \| `file_name` \| `creation_date` \| `modification_date` \| `output_date` \| `running_header_paragraph` \| `running_header_character` | Variable type |
+| `text` | string | custom_text: the text |
+| `scope` | `document` \| `section` | last_page_number: count the document or the section Default: `"document"`. |
+| `format` | string | Date types: date format, e.g. "dd.MM.yyyy" |
+| `style` | string | Running headers: paragraph or character style to pick the text from |
+| `textBefore` | string | Text shown before the value |
+| `textAfter` | string | Text shown after the value |
+
+#### `insert_text_variable`
+
+Insert a text variable into a text frame's story at the start, the end, or a character position.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `variable` *(required)* | string | Variable name (see list_text_variables) |
+| `frameId` | number | Stable id of the text frame (from create_text_frame / list_text_frames). Preferred over frameIndex. |
+| `frameIndex` | number | Index in page.textFrames (0 = frontmost) |
+| `pageIndex` | number | Page index (0-based), used with frameIndex Default: `0`. |
+| `position` | `end` \| `start` | Where to insert (ignored when offset is given) Default: `"end"`. |
+| `offset` | number | Character position in the story (0 = before the first character) |
 
 ### Text formatting and typography
 
@@ -554,6 +719,34 @@ List installed font families with their styles (use them for fontFamily / fontSt
 | `search` | string | Case-insensitive substring of the family name |
 | `family` | string | Exact family name: list only its styles |
 | `limit` | number | Maximum number of families (1-1000) Default: `60`. |
+
+#### `set_document_language`
+
+Set the language (hyphenation and spelling) for the document: the text defaults for new text, [Basic Paragraph] and every paragraph style, and optionally all existing text. Give the name or the locale code from list_languages, e.g. "German: 2006 Reform" / "Deutsch: Rechtschreibreform 2006" (de_DE_2006), "English: USA" (en_US), "English: UK" (en_GB), "French" (fr_FR), "Italian" (it_IT), "Spanish" (es_ES).
+
+| Parameter | Type | Description |
+|---|---|---|
+| `language` *(required)* | string | Language name or locale code (list_languages) |
+| `paragraphStyles` | boolean | Also set it in every paragraph style Default: `true`. |
+| `existingText` | boolean | Also set it on all text already in the document Default: `true`. |
+
+#### `set_style_language`
+
+Set the language of named paragraph and/or character styles (e.g. an English quote style in a German document). Every name is checked first; nothing changes if one is missing.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `language` *(required)* | string | Language name or locale code (list_languages) |
+| `paragraphStyles` | string[] | Paragraph style names |
+| `characterStyles` | string[] | Character style names |
+
+#### `list_languages`
+
+List the languages InDesign offers for hyphenation and spelling, with their locale codes. Names depend on the InDesign UI language; the codes do not.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `search` | string | Only languages whose name or code contains this text |
 
 ### Styles
 
@@ -803,6 +996,9 @@ Create a straight or curved line between two points (mm). Curve: give controlPoi
 | `pageIndex` | number | Page index (0-based) Default: `0`. |
 | `name` | string | Object name (shown in the Layers panel) |
 | `label` | string | Script label (shown by list_page_items) |
+| `master` | string | Create on this master instead of a document page ("A-Master", or its prefix "A"); pageIndex is then ignored. Master items appear on every page that uses the master. |
+| `masterSide` | `both` \| `left` \| `right` | For a two-page master: which master page gets the item (both = one item per page, same position on each). Default: `"both"`. |
+| `layer` | string | Layer to create the item on (default: the active layer) |
 
 #### `create_polygon`
 
@@ -967,6 +1163,9 @@ Create a rectangle shape
 | `strokeColor` | string | Stroke color |
 | `strokeWidth` | number | Stroke width in points Default: `1`. |
 | `cornerRadius` | number | Corner radius in mm Default: `0`. |
+| `master` | string | Create on this master instead of a document page ("A-Master", or its prefix "A"); pageIndex is then ignored. Master items appear on every page that uses the master. |
+| `masterSide` | `both` \| `left` \| `right` | For a two-page master: which master page gets the item (both = one item per page, same position on each). Default: `"both"`. |
+| `layer` | string | Layer to create the item on (default: the active layer) |
 
 #### `create_ellipse`
 
@@ -982,6 +1181,9 @@ Create an ellipse shape
 | `fillColor` | string | Fill color |
 | `strokeColor` | string | Stroke color |
 | `strokeWidth` | number | Stroke width in points Default: `1`. |
+| `master` | string | Create on this master instead of a document page ("A-Master", or its prefix "A"); pageIndex is then ignored. Master items appear on every page that uses the master. |
+| `masterSide` | `both` \| `left` \| `right` | For a two-page master: which master page gets the item (both = one item per page, same position on each). Default: `"both"`. |
+| `layer` | string | Layer to create the item on (default: the active layer) |
 
 #### `set_object_geometry`
 
@@ -1156,6 +1358,9 @@ Place an image into a new frame (mm). Give width and height for a fixed frame, o
 | `contentOffsetY` | number | Move the image inside the frame by this many mm (after fitting) |
 | `contentScale` | number | Scale the image content to this percentage (after fitting) |
 | `createFrame` | boolean | Create a frame first (false = place at x,y with its own size) Default: `true`. |
+| `master` | string | Create on this master instead of a document page ("A-Master", or its prefix "A"); pageIndex is then ignored. Master items appear on every page that uses the master. |
+| `masterSide` | `both` \| `left` \| `right` | For a two-page master: which master page gets the item (both = one item per page, same position on each). Default: `"both"`. |
+| `layer` | string | Layer to create the item on (default: the active layer) |
 
 #### `place_image_in_shape`
 

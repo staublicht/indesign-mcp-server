@@ -11,7 +11,7 @@
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { ToolListChangedNotificationSchema } from '@modelcontextprotocol/sdk/types.js';
-import { execSync } from 'child_process';
+import { execSync, execFileSync } from 'child_process';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
@@ -1945,6 +1945,147 @@ async function main() {
     testDoc = flyer;
   });
 
+
+  console.log('\nMasters, page numbers, language and threads');
+  // Text of every page of a PDF (macOS PDFKit through JXA), so page-number characters are checked as printed
+  const pdfPages = (file) => execFileSync('osascript', ['-l', 'JavaScript', '-e',
+    'ObjC.import("PDFKit"); function run(argv) { var d = $.PDFDocument.alloc.initWithURL($.NSURL.fileURLWithPath(argv[0])); var out = []; ' +
+    'for (var i = 0; i < d.pageCount; i++) { var s = d.pageAtIndex(i).string; out.push(s.isNil() ? "" : ObjC.unwrap(s)); } return out.join("\\f"); }', file], { encoding: 'utf8' }).split('\f');
+
+  let news;
+  await test('newsletter: master with background and "Seite X von Y" footer on a layer, applied to all pages', async () => {
+    news = await newDoc({ preset: 'A4', pages: 4, marginTop: 15, marginBottom: 15, marginLeft: 15, marginRight: 15 });
+    testDoc = news;
+    await call('create_color_swatch', { name: 'Cream', colorValues: [0, 3, 12, 0] });
+    await call('create_layer', { name: 'Background' });
+    // the default master is "A-<localised name>"; give it the name the request uses
+    const renamed = await call('rename_master_spread', { master: 'A', newName: 'Master' });
+    assert(/-> A-Master/.test(renamed), renamed);
+    const bg = await call('create_rectangle', { x: 0, y: 0, width: 210, height: 297, fillColor: 'Cream', master: 'A-Master', layer: 'Background' });
+    assert(/master=A-Master/.test(bg), `the rectangle is on the master: ${bg}`);
+    const footer = await call('create_text_frame', { content: 'Seite <?page_number?> von <?last_page?>', x: 15, y: 280, width: 180, height: 8, fontSize: 9, master: 'A-Master' });
+    assert(/master=A-Master/.test(footer), footer);
+    eq(inspect(`return app.activeDocument.pageItems.itemByID(${idOf(bg)}).getElements()[0].itemLayer.name;`), 'Background', 'the rectangle is on the Background layer');
+    assert(/Master A-Master applied to pages 1-4/.test(await call('apply_master_to_pages', { master: 'A-Master', pageRange: 'all' })), 'applied');
+    const listing = await call('list_master_spreads');
+    assert(/A-Master .*used by pages: 1-4/.test(listing), listing);
+    assert(listing.includes(`id=${idOf(footer)}`) && listing.includes(`id=${idOf(bg)}`), `the master items are listed: ${listing}`);
+    // reading the frame back gives the tokens, not a guessed number
+    assert(/Seite <\?page_number\?> von <\?last_page\?>/.test(await call('get_text_content', { frameId: idOf(footer) })), 'tokens round-trip');
+    // printed: page 3 reads "Seite 3 von 4"
+    const pdf = path.join(outDir, 'newsletter.pdf');
+    await call('export_pdf', { filePath: pdf, confirmDestructive: true });
+    const pages = pdfPages(pdf);
+    eq(pages.length, 4, 'four PDF pages');
+    for (let i = 0; i < 4; i++) assert(pages[i].includes(`Seite ${i + 1} von 4`), `page ${i + 1} prints "Seite ${i + 1} von 4": ${JSON.stringify(pages[i])}`);
+    const prev = await callRaw('render_preview', { pageIndex: 2, resolution: 36 });
+    assert(prev.some((c) => c.type === 'image'), 'page 3 renders');
+  });
+
+  await test('master spreads: create based on another, margins/columns, override, numbering, delete', async () => {
+    assert(news, 'needs the newsletter document');
+    const created = await call('create_master_spread', { prefix: 'B', name: 'Article', basedOn: 'A' });
+    assert(/Master created: B-Article .*based on A-Master/.test(created), created);
+    await fails('create_master_spread', { prefix: 'B' }, /already used by B-Article/);
+    const mg = await call('set_master_margins_columns', { master: 'B-Article', top: 20, columns: 3, columnGutter: 5 });
+    assert(/margins t\/b\/l\/r 20\/15\/15\/15 mm, columns 3 gutter 5 mm/.test(mg), mg);
+    await call('apply_master_to_pages', { master: 'B', pageRange: '2-3' });
+    eq(inspect('var d = app.activeDocument, n = []; for (var i = 0; i < d.pages.length; i++) n.push(d.pages[i].appliedMaster.name + ":" + d.pages[i].marginPreferences.columnCount); return n.join(",");'),
+      'A-Master:1,B-Article:3,B-Article:3,A-Master:1', 'masters and columns per page');
+    await fails('apply_master_to_pages', { master: 'Z' }, /Master not found: Z\. Masters: .*A-Master/);
+    await fails('add_page', { masterPage: 'Nope' }, /Master not found: Nope/);
+    // override the footer on page 3 (it comes from A-Master through B-Article)
+    const footerId = Number(inspect('var m = app.activeDocument.masterSpreads.itemByName("A-Master"); return m.textFrames[0].id;'));
+    const ov = await call('override_master_item', { pageIndex: 2, itemId: footerId });
+    const newId = idOf(ov.split('->')[1]);
+    assert(Number.isFinite(newId) && newId !== footerId && /page=3/.test(ov), ov);
+    await fails('override_master_item', { pageIndex: 2, itemId: 999999 }, /not a master item shown on page 3/);
+    // numbering: roman from page 1, a new section starting at 1 on page 3
+    await call('set_page_numbering', { pageIndex: 0, startNumber: 1, style: 'lower_roman' });
+    const sec = await call('set_page_numbering', { pageIndex: 2, startNumber: 1, style: 'arabic', marker: 'Teil 2' });
+    assert(/Section created at page 3/.test(sec), sec);
+    eq(pageNames(), 'i,ii,1,2', 'page names follow the sections');
+    const sections = await call('list_sections');
+    assert(/pages 1-2 \(2\), numbering starts at 1, style lower_roman/.test(sections) && /pages 3-4 \(2\).*marker "Teil 2"/.test(sections), sections);
+    // delete B: pages 2-3 lose their master
+    await fails('delete_master_spread', { master: 'B' }, /confirm/i);
+    const del = await call('delete_master_spread', { master: 'B', confirmDestructive: true });
+    assert(/Master deleted: B-Article .*without a master: 2-3/.test(del), del);
+    await call('apply_master_to_pages', { master: 'A-Master', pageRange: '2-3' });
+    eq(numAfter(await call('add_page', { masterPage: 'none' }), 'Total pages'), 5, 'a page without master was added');
+    assert(/Pages without a master: 5/.test(await call('list_master_spreads', { includeItems: false })), 'page 5 has no master');
+    await call('delete_page', { pageIndex: 4, confirmDestructive: true });
+  });
+
+  await test('facing pages: masterSide puts items on the left, right or both master pages', async () => {
+    const name = await newDoc({ preset: 'A5', pages: 3, facingPages: true });
+    testDoc = name;
+    const both = await call('create_rectangle', { x: 5, y: 5, width: 10, height: 10, master: 'A' });
+    eq(both.split('\n').length, 2, `one rectangle per master page: ${both}`);
+    assert(/master=A-[^ ]+\/left/.test(both) && /master=A-[^ ]+\/right/.test(both), both);
+    const right = await call('create_line', { x1: 0, y1: 200, x2: 148, y2: 200, master: 'A', masterSide: 'right', weight: 1 });
+    assert(/\/right/.test(right) && !/\/left/.test(right), right);
+    await closeDoc(name);
+    testDoc = news;
+  });
+
+  await test('text variables: <?var:Name?>, insert_text_variable and list_text_variables', async () => {
+    assert(news, 'needs the newsletter document');
+    assert(/Text variable created: Issue/.test(await call('create_text_variable', { name: 'Issue', type: 'custom_text', text: 'Ausgabe 12/2026' })), 'created');
+    await fails('create_text_variable', { name: 'Issue', type: 'custom_text', text: 'x' }, /already exists/);
+    const f = await call('create_text_frame', { content: '<?var:Issue?> - ', x: 15, y: 15, width: 180, height: 10 });
+    await fails('create_text_frame', { content: '<?var:Nope?>', x: 15, y: 30, width: 50, height: 10 }, /Text variable not found: Nope.*Issue/);
+    await call('insert_text_variable', { variable: 'Issue', frameId: idOf(f) });
+    const vars = await call('list_text_variables');
+    assert(/Issue \(custom_text_type, text "Ausgabe 12\/2026"\) used 2x/.test(vars), vars);
+    assert(/\[used for <\?last_page\?>\]/.test(vars), 'the total-pages variable is marked');
+    assert(/<\?var:Issue\?> - <\?var:Issue\?>/.test(await call('get_text_content', { frameId: idOf(f) })), 'read back as tokens');
+  });
+
+  await test('language: list_languages, set_document_language, set_style_language', async () => {
+    assert(news, 'needs the newsletter document');
+    const langs = await call('list_languages', { search: 'de_DE' });
+    const german = langs.split('\n').find((l) => /\(de_DE_2006\)/.test(l)) || langs.split('\n').find((l) => /\(de_DE/.test(l));
+    assert(german, `a German language is listed: ${langs}`);
+    const code = german.match(/\((de_DE[^)]*)\)/)[1];
+    await call('create_paragraph_style', { name: 'NlBody', fontSize: 10 });
+    await call('create_paragraph_style', { name: 'NlQuote', fontSize: 10 });
+    const set = await call('set_document_language', { language: code });
+    assert(/Language set to .*text defaults/.test(set), set);
+    eq(inspect('var d = app.activeDocument; return d.textDefaults.appliedLanguage.icuLocaleName + "," + d.paragraphStyles.itemByName("NlBody").appliedLanguage.icuLocaleName;'), `${code},${code}`, 'defaults and styles are German');
+    await call('set_style_language', { language: 'en_US', paragraphStyles: ['NlQuote'] });
+    eq(inspect('return app.activeDocument.paragraphStyles.itemByName("NlQuote").appliedLanguage.icuLocaleName;'), 'en_US', 'one style is English');
+    await fails('set_style_language', { language: 'en_US', paragraphStyles: ['NlQuote', 'Nope'] }, /Not found: paragraph style Nope/);
+    await fails('set_document_language', { language: 'Klingon' }, /Language not found: Klingon/);
+  });
+
+  await test('threads: two 2-column frames, the overflow flows on; set_story with mixed styles', async () => {
+    assert(news, 'needs the newsletter document');
+    await call('create_paragraph_style', { name: 'NlHead', fontSize: 18 });
+    const long = Array.from({ length: 60 }, (_, i) => `Absatz ${i + 1}: Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod tempor.`).join('\n');
+    const a = await call('create_text_frame', { content: long, x: 15, y: 30, width: 180, height: 100, columns: 2, columnGutter: 5, paragraphStyle: 'NlBody', pageIndex: 1 });
+    assert(/columns=2 gutter=5/.test(a) && /overflows=true/.test(a), a);
+    const b = await call('create_text_frame', { content: '', x: 15, y: 30, width: 180, height: 240, columns: 2, columnGutter: 5, pageIndex: 2 });
+    await fails('thread_text_frames', { frameIds: [idOf(b), idOf(a)] }, /already has text/);
+    const t = await call('thread_text_frames', { frameIds: [idOf(a), idOf(b)] });
+    assert(new RegExp(`frames ${idOf(a)} \\(page=2\\) -> ${idOf(b)} \\(page=3\\)`).test(t) && /overflows=false/.test(t), t);
+    assert(Number(inspect(`return app.activeDocument.pageItems.itemByID(${idOf(b)}).getElements()[0].characters.length;`)) > 0, 'the second frame holds the overflow');
+    assert((await call('list_text_threads')).includes(`${idOf(a)} (page=2) -> ${idOf(b)} (page=3)`), 'listed');
+    const s = await call('set_story', { frameId: idOf(a), paragraphs: [{ style: 'NlHead', text: 'Titel' }, { style: 'NlBody', text: 'Erster Absatz.\nZweite Zeile.' }, { style: 'NlBody', text: 'Seite <?page_number?>' }] });
+    assert(/3 paragraphs/.test(s) && /overflows=false/.test(s), s);
+    eq(inspect(`var st = app.activeDocument.pageItems.itemByID(${idOf(a)}).getElements()[0].parentStory, n = []; for (var i = 0; i < st.paragraphs.length; i++) n.push(st.paragraphs[i].appliedParagraphStyle.name); return n.join(",");`),
+      'NlHead,NlBody,NlBody', 'each paragraph has its style');
+    await fails('set_story', { frameId: idOf(a), paragraphs: [{ style: 'Nope', text: 'x' }] }, /Not found: paragraph style Nope/);
+    assert(/Titel/.test(await call('get_text_content', { frameId: idOf(a) })), 'the story is unchanged after a failed call');
+  });
+
+  await test('two calls started at the same time both return a result', async () => {
+    assert(news, 'needs the newsletter document');
+    const [x, y, z] = await Promise.all([call('list_master_spreads', { includeItems: false }), call('list_sections'), call('get_document_info')]);
+    assert(/MASTER SPREADS/.test(x) && /SECTIONS/.test(y) && /Pages/.test(z), `all three returned: ${[x, y, z].map((v) => v.slice(0, 40)).join(' | ')}`);
+    await closeDoc(news);
+    testDoc = flyer;
+  });
 
   console.log('\nErrors');
   await test('errors are readable: no osascript paths, numeric codes for InDesign errors', async () => {

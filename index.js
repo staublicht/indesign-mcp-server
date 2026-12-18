@@ -18,9 +18,12 @@ import { createExtraTools } from './tools/extra-tools.js';
 import { createVectorTools } from './tools/vector-tools.js';
 import { createGraphicsTools } from './tools/graphics-tools.js';
 import { createResourceTools } from './tools/resource-tools.js';
+import { toolFilter } from './lib/tool-groups.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+
+const BATCH_MAX_STEPS = 50;
 
 const PACKAGE_VERSION = (() => {
   try { return JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf8')).version; } catch { return '0.0.0'; }
@@ -192,6 +195,31 @@ CAUTION: Only do this if you understand the risks and have verified the operatio
   setupToolHandlers() {
     const buildToolDefinitions = () => [
         ...this.extra.definitions,
+
+        // =================== BATCH ===================
+        {
+          name: 'batch',
+          description: `Run several tool calls in one request, in order, and get all results back at once. Use it for a sequence that needs no decision in between (e.g. create styles, then frames, then apply the styles). Each step is validated and runs exactly as if it were called on its own, including the confirmDestructive rules. Not allowed as steps: batch and execute_indesign_code. Stops at the first failing step unless continueOnError is true. At most ${BATCH_MAX_STEPS} steps.`,
+          inputSchema: {
+            type: 'object',
+            properties: {
+              steps: {
+                type: 'array',
+                description: 'The calls to run, in order: [{ "tool": "create_text_frame", "arguments": { ... } }, ...]',
+                items: {
+                  type: 'object',
+                  properties: {
+                    tool: { type: 'string', description: 'Tool name' },
+                    arguments: { type: 'object', description: 'The tool\'s arguments, as for a direct call' },
+                  },
+                  required: ['tool'],
+                },
+              },
+              continueOnError: { type: 'boolean', description: 'Run the remaining steps after a step fails', default: false },
+            },
+            required: ['steps'],
+          },
+        },
 
         // =================== DOCUMENT MANAGEMENT ===================
         {
@@ -1004,8 +1032,14 @@ CAUTION: Only do this if you understand the risks and have verified the operatio
       return this._toolDefs;
     };
 
+    // INDESIGN_TOOLS limits the listed (and callable) tools to some groups, see lib/tool-groups.js
+    const filter = toolFilter(process.env.INDESIGN_TOOLS, allDefinitions().map((d) => d.name));
+    for (const w of filter.warnings) console.error(`[indesign-mcp] ${w}`);
+    this.toolEnabled = filter.allows;
+    const listedDefinitions = () => allDefinitions().filter((d) => filter.allows(d.name));
+
     this.server.setRequestHandler(ListToolsRequestSchema, async () => ({
-      tools: allDefinitions(),
+      tools: listedDefinitions(),
     }));
 
     this.server.setRequestHandler(CallToolRequestSchema, async (request) => {
@@ -1013,7 +1047,20 @@ CAUTION: Only do this if you understand the risks and have verified the operatio
       let args = request.params.arguments;
 
       try {
+        if (!filter.allows(name) && allDefinitions().some((d) => d.name === name)) {
+          throw new McpError(ErrorCode.MethodNotFound, `Tool ${name} is not enabled (INDESIGN_TOOLS=${process.env.INDESIGN_TOOLS})`);
+        }
         args = this.validateArguments(name, args, allDefinitions());
+        if (name === 'batch') return await this.runBatch(args, allDefinitions());
+        return await this.dispatchTool(name, args);
+      } catch (error) {
+        throw new McpError(ErrorCode.InternalError, `Error executing tool ${name}: ${error.message}`);
+      }
+    });
+  }
+
+  // Run one already validated tool call
+  async dispatchTool(name, args) {
         if (this.extra.handlers[name]) return await this.extra.handlers[name](args || {});
         switch (name) {
           // Document Management
@@ -1087,13 +1134,51 @@ CAUTION: Only do this if you understand the risks and have verified the operatio
           case 'data_merge': return await this.dataMerge(args);
 
           default:
-            if (this.extra.handlers[name]) return await this.extra.handlers[name](args || {});
             throw new McpError(ErrorCode.MethodNotFound, `Unknown tool: ${name}`);
         }
+  }
+
+  // batch: run a list of tool calls in order. Every step goes through the same validation
+  // and handler as a direct call; a failing step is reported, never silently dropped.
+  async runBatch(args, definitions) {
+    const steps = args.steps;
+    if (!steps.length) throw new Error('steps is empty');
+    if (steps.length > BATCH_MAX_STEPS) throw new Error(`Too many steps: ${steps.length} (at most ${BATCH_MAX_STEPS})`);
+    // Check every step before running any, so a typo in step 5 does not leave steps 1-4 half done
+    const prepared = steps.map((step, i) => {
+      const label = `Step ${i + 1}`;
+      if (!step || typeof step.tool !== 'string') throw new Error(`${label}: "tool" must be a tool name`);
+      if (step.tool === 'batch' || step.tool === 'execute_indesign_code') throw new Error(`${label}: ${step.tool} cannot run inside batch`);
+      if (!definitions.some((d) => d.name === step.tool)) throw new Error(`${label}: unknown tool ${step.tool}`);
+      if (!this.toolEnabled(step.tool)) throw new Error(`${label}: tool ${step.tool} is not enabled (INDESIGN_TOOLS)`);
+      try {
+        return { tool: step.tool, args: this.validateArguments(step.tool, step.arguments, definitions) };
       } catch (error) {
-        throw new McpError(ErrorCode.InternalError, `Error executing tool ${name}: ${error.message}`);
+        throw new Error(`${label} (${step.tool}): ${error.message}`);
       }
     });
+
+    const content = [];
+    let failed = 0;
+    for (let i = 0; i < prepared.length; i++) {
+      const { tool, args: stepArgs } = prepared[i];
+      const head = `[${i + 1}/${prepared.length}] ${tool}`;
+      try {
+        const result = await this.dispatchTool(tool, stepArgs);
+        const items = result?.content || [];
+        const text = items.filter((c) => c.type === 'text').map((c) => c.text).join('\n');
+        content.push({ type: 'text', text: `${head}: ${text || 'done'}` });
+        content.push(...items.filter((c) => c.type !== 'text'));
+      } catch (error) {
+        failed++;
+        content.push({ type: 'text', text: `${head}: FAILED: ${error.message}` });
+        if (!args.continueOnError) {
+          if (i + 1 < prepared.length) content.push({ type: 'text', text: `Stopped: steps ${i + 2}-${prepared.length} were not run.` });
+          break;
+        }
+      }
+    }
+    return failed ? { content, isError: true } : { content };
   }
 
   // =================== CORE UTILITIES ===================

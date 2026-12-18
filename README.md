@@ -1,6 +1,6 @@
 # InDesign MCP Server
 
-A comprehensive **Model Context Protocol (MCP) server** for **Adobe InDesign automation** with **94 tools**. This server enables AI assistants like Claude to directly control Adobe InDesign, automating complex publishing workflows, document creation, and professional layout tasks.
+A comprehensive **Model Context Protocol (MCP) server** for **Adobe InDesign automation** with **95 tools**. This server enables AI assistants like Claude to directly control Adobe InDesign, automating complex publishing workflows, document creation, and professional layout tasks.
 
 ## 🚀 Features
 
@@ -76,6 +76,15 @@ Add the server to your MCP client configuration (e.g., Claude Desktop):
   }
 }
 ```
+
+### Environment variables (optional, in `env`)
+
+| Variable | Effect |
+|---|---|
+| `INDESIGN_APP_NAME` | Application name, default `Adobe InDesign 2026` |
+| `INDESIGN_ALLOWED_DIRS` | Extra folders (colon-separated) the tools may read and write, besides your home folder and `/Users/Shared` |
+| `INDESIGN_TOOLS` | Only list some tool groups, so the model reads a shorter tool list. Comma-separated groups and/or single tool names, e.g. `documents,pages,text,styles,inspect`. Groups: `documents`, `pages`, `inspect`, `text`, `typography`, `styles`, `vector`, `fill`, `objects`, `images`, `colour`, `tables`, `layers`, `export`, `utilities`. `batch` is always listed. Unset or `all` = every tool. |
+| `INDESIGN_ALLOW_ARBITRARY_CODE` | `1` enables `execute_indesign_code` (off by default) |
 
 ### 4. Start Adobe InDesign
 
@@ -166,6 +175,9 @@ New swatches default to **CMYK** (0-100). `hex` or RGB values are converted to C
 - `export_images` writes `<document>_page<N>.png|jpg` per page (N = the position) at the requested dpi and lists every file it wrote and the pages it exported.
 - Both tools overwrite files and therefore require `confirmDestructive: true`.
 
+### Batch
+`batch` runs a list of tool calls (`[{ "tool": ..., "arguments": {...} }]`) in one request and returns one result line per step. That saves a model round trip per step for sequences that need no decision in between. Every step is validated before the first one runs, each runs exactly like a direct call (including `confirmDestructive`), and the batch stops at the first failure unless `continueOnError: true`. `batch` and `execute_indesign_code` cannot be steps.
+
 ### Saving
 - `save_document` without `filePath` is a plain save of the active document (or of the one named by `name`). A document that was never saved gets a clear message asking for `filePath`.
 - With `filePath` it is Save As: the same document is renamed and stays open. If the path is the document's own file, it is just a plain save (no confirmation, no failure). Overwriting a *different* existing file needs `confirmDestructive: true`; saving onto the file of another open document is refused. New files need no confirmation.
@@ -174,7 +186,7 @@ New swatches default to **CMYK** (0-100). `hex` or RGB values are converted to C
 ## 🛠️ Tool reference
 
 <!-- TOOLS:START -->
-_94 tools. Generated from the server's tool schemas by `npm run docs`._
+_95 tools. Generated from the server's tool schemas by `npm run docs`._
 
 ### Documents
 
@@ -1409,6 +1421,15 @@ Merge the active document (which needs data field placeholders) with a CSV/TXT d
 | `confirmDestructive` | boolean | REQUIRED: Confirm bulk file creation Default: `false`. |
 
 ### Utilities
+
+#### `batch`
+
+Run several tool calls in one request, in order, and get all results back at once. Use it for a sequence that needs no decision in between (e.g. create styles, then frames, then apply the styles). Each step is validated and runs exactly as if it were called on its own, including the confirmDestructive rules. Not allowed as steps: batch and execute_indesign_code. Stops at the first failing step unless continueOnError is true. At most 50 steps.
+
+| Parameter | Type | Description |
+|---|---|---|
+| `steps` *(required)* | object[] | The calls to run, in order: [{ "tool": "create_text_frame", "arguments": { ... } }, ...] |
+| `continueOnError` | boolean | Run the remaining steps after a step fails Default: `false`. |
 
 #### `execute_indesign_code`
 
